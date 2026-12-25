@@ -176,6 +176,50 @@ func TestFullQueueBlocksPublisherUntilItsDeadline(t *testing.T) {
 	})
 }
 
+// The publisher's context ends while an earlier handler runs. That is no reason to
+// lose the event for a queue that has room.
+func TestEndedContextDoesNotLoseQueuedEvents(t *testing.T) {
+	b := eventbus.New(eventbus.WithQueueSize(100))
+	var cancel context.CancelFunc
+	handled := 0
+	got(t)(eventbus.Subscribe(b, func(context.Context, orderCreated) error { cancel(); return nil }))
+	got(t)(eventbus.SubscribeAsync(b, func(context.Context, orderCreated) error { handled++; return nil }))
+	for range 100 { // select picks at random, so ask often
+		ctx, end := context.WithCancel(t.Context())
+		cancel = end
+		if err := eventbus.Publish(b, ctx, orderCreated{}); err != nil {
+			t.Errorf("Publish = %v", err)
+		}
+		end()
+	}
+	shutdown(t, b)
+	if handled != 100 {
+		t.Errorf("handled %d of 100", handled)
+	}
+}
+
+func TestGoexitDoesNotStopTheQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var reported []any
+		b := eventbus.New(eventbus.WithErrorHandler(func(e any, _ error) { reported = append(reported, e) }))
+		var handled []int
+		got(t)(eventbus.SubscribeAsync(b, func(_ context.Context, e userDeleted) error {
+			if e.ID%2 == 0 {
+				runtime.Goexit()
+			}
+			handled = append(handled, e.ID)
+			return nil
+		}))
+		for i := range 5 { // the last one while the queue is closed
+			publish(t, b, userDeleted{i})
+		}
+		shutdown(t, b)
+		if !slices.Equal(handled, []int{1, 3}) || len(reported) != 3 || reported[2] != (userDeleted{4}) {
+			t.Errorf("handled %v, reported %v; want 1 and 3 handled, 0, 2 and 4 reported", handled, reported)
+		}
+	})
+}
+
 func TestUnsubscribe(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := eventbus.New(eventbus.WithQueueSize(1))
@@ -326,6 +370,33 @@ func TestShutdownDeadlineCancelsSyncHandlerAndRetry(t *testing.T) {
 		if err := <-result; !errors.Is(err, cause) || time.Since(start) != time.Second {
 			t.Errorf("Publish = %v after %v, want the handler's error after 1s", err, time.Since(start))
 		}
+	})
+}
+
+// The handler ignores its context, so its queue never gets a free place again.
+func TestShutdownDeadlineReleasesBlockedPublisher(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := eventbus.New(eventbus.WithQueueSize(0))
+		release := make(chan struct{})
+		got(t)(eventbus.SubscribeAsync(b, func(context.Context, orderCreated) error { <-release; return nil }))
+		publish(t, b, orderCreated{"stuck"})
+		result := make(chan error, 1)
+		go func() { result <- eventbus.Publish(b, context.Background(), orderCreated{"waiting"}) }()
+		synctest.Wait()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		b.Shutdown(ctx)
+		synctest.Wait()
+		select {
+		case err := <-result:
+			if !errors.Is(err, eventbus.ErrDropped) {
+				t.Errorf("Publish = %v, want ErrDropped", err)
+			}
+		default:
+			t.Error("Publish is still blocked")
+		}
+		close(release)
+		shutdown(t, b)
 	})
 }
 

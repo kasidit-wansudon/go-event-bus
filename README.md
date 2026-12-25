@@ -68,7 +68,8 @@ go run ./examples/two-services  # two buses over Redis; starts an in-memory
 | context | the publisher's | its values, without its deadline and cancellation |
 | when slow | the publisher waits | up to `WithQueueSize` events wait (64), then the publisher |
 
-One failing or panicking handler does not keep the event from the others.
+One failing or panicking handler does not keep the event from the others. The
+same goes for middleware.
 
 A handler for an interface type gets every event that implements it, so
 `Subscribe(bus, func(ctx context.Context, e any) error {...})` is an audit log.
@@ -130,6 +131,9 @@ the middleware, so a dead letter handler can store what was not handled.
 - All handlers of an event share the same value. Do not modify what its pointers,
   slices and maps lead to.
 - During a shutdown, handlers that publish follow-up events get `ErrClosed`.
+- A handler called with `Subscribe` must not end its goroutine with
+  `runtime.Goexit`, which `t.FailNow` does: for an event from another process,
+  that is the goroutine that receives the topic.
 
 ## Tests
 

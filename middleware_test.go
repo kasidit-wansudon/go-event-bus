@@ -106,6 +106,16 @@ func TestDeadLetterThatCannotBeSaved(t *testing.T) {
 	}
 }
 
+func TestPanicInMiddlewareIsAnError(t *testing.T) {
+	b := eventbus.New(eventbus.WithMiddleware(
+		eventbus.DeadLetterMiddleware(func(context.Context, any, error) error { panic("no database") })))
+	got(t)(eventbus.Subscribe(b, func(context.Context, orderCreated) error { return errors.New("no") }))
+	var pe *eventbus.PanicError
+	if err := eventbus.Publish(b, t.Context(), orderCreated{}); !errors.As(err, &pe) || pe.Value != "no database" {
+		t.Errorf("err = %v, want the panic", err)
+	}
+}
+
 func TestAsyncErrorsReachTheErrorHandler(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cause := errors.New("no")

@@ -2,6 +2,7 @@ package eventbus
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"runtime/debug"
@@ -108,8 +109,14 @@ func (s *Subscription) enqueue(ctx context.Context, event any) error {
 	s.mu.Unlock()
 	defer s.senders.Done()
 
+	d := delivery{context.WithoutCancel(ctx), event}
+	select { // first alone: with a choice, an ended ctx could win over a free place
+	case s.queue <- d:
+		return nil
+	default:
+	}
 	select {
-	case s.queue <- delivery{context.WithoutCancel(ctx), event}:
+	case s.queue <- d:
 		return nil
 	case <-s.quit:
 		return nil
@@ -137,14 +144,25 @@ func (s *Subscription) stop() {
 }
 
 func (s *Subscription) work() {
-	for d := range s.queue {
+	var d delivery
+	finished := false
+	defer func() {
+		if !finished { // the handler has ended this goroutine
+			s.bus.onError(d.event, errGoexit)
+			s.bus.workers.Go(s.work)
+		}
+	}()
+	for d = range s.queue {
 		if err := s.handle(d.ctx, d.event); err != nil {
 			s.bus.onError(d.event, err)
 		}
 	}
+	finished = true
 }
 
-// PanicError is the error of a handler that panicked.
+var errGoexit = errors.New("eventbus: handler called runtime.Goexit")
+
+// PanicError is the error of a handler, or of its middleware, that panicked.
 type PanicError struct {
 	Value any
 	Stack []byte
@@ -158,23 +176,32 @@ func (e *PanicError) Unwrap() error {
 	return err
 }
 
-// wrap builds the pipeline around a handler: middleware on the outside, then
-// the conversion of panics to errors, so that middleware sees them as such.
-func (b *Bus) wrap(handler Handler) Handler {
-	h := func(ctx context.Context, event any) (err error) {
-		if ctx.Err() != nil {
-			return context.Cause(ctx)
-		}
+// recovering turns a panic of h into an error.
+func recovering(h Handler) Handler {
+	return func(ctx context.Context, event any) (err error) {
 		defer func() {
 			if v := recover(); v != nil {
 				err = &PanicError{Value: v, Stack: debug.Stack()}
 			}
 		}()
-		return handler(ctx, event)
+		return h(ctx, event)
 	}
+}
+
+// wrap builds the pipeline around a handler. Panics become errors on both sides
+// of the middleware: inside, so that it sees those of the handler as errors, and
+// outside, because it can panic as well, for example while saving a dead letter.
+func (b *Bus) wrap(handler Handler) Handler {
+	h := recovering(func(ctx context.Context, event any) error {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		return handler(ctx, event)
+	})
 	for _, m := range slices.Backward(b.middleware) {
 		h = m(h)
 	}
+	h = recovering(h)
 	// Outermost: a shutdown that runs out of time cancels handlers and retries.
 	return func(ctx context.Context, event any) error {
 		ctx, cancel := context.WithCancelCause(ctx)

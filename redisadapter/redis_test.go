@@ -133,3 +133,16 @@ func TestShutdownEndsTheSubscription(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+func TestClosedAdapterTakesNoSubscriptions(t *testing.T) {
+	s := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: s.Addr()})
+	defer client.Close()
+	a := redisadapter.New(client, "test")
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Subscribe(t.Context(), "ping", func([]byte) {}); err == nil {
+		t.Error("a closed adapter accepted a subscription that nobody will end")
+	}
+}
