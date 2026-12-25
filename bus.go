@@ -16,7 +16,6 @@ import (
 	"fmt"
 	"log/slog"
 	"reflect"
-	"slices"
 	"sync"
 )
 
@@ -42,7 +41,7 @@ type Bus struct {
 
 	mu      sync.RWMutex
 	closed  bool
-	subs    []*Subscription // replaced, never changed, so publishers can read a snapshot
+	subs    []*Subscription // no element is ever changed, so publishers can use a snapshot
 	inUse   sync.WaitGroup  // publishes and remote deliveries going on
 	workers sync.WaitGroup  // goroutines of asynchronous subscriptions
 	drained chan struct{}   // closed when everything accepted has been handled
@@ -203,7 +202,7 @@ func (b *Bus) add(s *Subscription) error {
 	if b.closed {
 		return ErrClosed
 	}
-	b.subs = append(slices.Clip(b.subs), s) // Clip forces a copy
+	b.subs = append(b.subs, s) // beyond the length of every snapshot
 	if s.queue != nil {
 		b.workers.Go(s.work)
 	}

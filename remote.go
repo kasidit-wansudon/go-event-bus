@@ -3,7 +3,6 @@ package eventbus
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"reflect"
 	"sync"
@@ -131,9 +130,6 @@ func (b *Bus) receive(t topic, payload []byte) {
 		return
 	}
 	var event any
-	if err == nil && env.Event == nil {
-		err = errors.New("no event in payload")
-	}
 	if err == nil {
 		event, err = t.decode(env.Event)
 	}
